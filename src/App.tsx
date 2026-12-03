@@ -95,6 +95,9 @@ import {
   createEmptyPendingSyncState,
   normalizePendingSyncState,
   hasAnyPendingSync,
+  countPendingSyncItems,
+  subtractPendingSyncState,
+  bootstrapUnsyncedLocalPending,
   mergeCharactersForSync,
   mergeCollectionWithPending,
   mergeAquariumPayloadWithRemote,
@@ -138,7 +141,9 @@ import {
   getSyncStatusLabel,
 } from './utils/cloudSync';
 import {
+  formatFirebaseAuthErrorVi,
   isFirebaseAdminUser,
+  parseFirestoreErrorMessage,
   signInWithGoogle,
   signOutGoogle,
   subscribeAuthChanges,
@@ -693,12 +698,40 @@ export default function App() {
   const [pendingSync, setPendingSync] = useState<PendingSyncState>(() => {
     try {
       const saved = localStorage.getItem(PENDING_SYNC_STORAGE_KEY);
-      return saved ? normalizePendingSyncState(JSON.parse(saved)) : createEmptyPendingSyncState();
+      const parsed = saved
+        ? normalizePendingSyncState(JSON.parse(saved))
+        : createEmptyPendingSyncState();
+      const bootstrapped = bootstrapUnsyncedLocalPending(
+        parsed,
+        {
+          characters,
+          roleplayScenarios,
+          characterNotes,
+          artworks,
+        },
+        getLastLocalSyncTimestamp()
+      );
+      if (hasAnyPendingSync(bootstrapped)) {
+        localStorage.setItem(PENDING_SYNC_STORAGE_KEY, JSON.stringify(bootstrapped));
+      }
+      return bootstrapped;
     } catch {
       return createEmptyPendingSyncState();
     }
   });
   const pendingSyncRef = useRef<PendingSyncState>(pendingSync);
+  const mutationEpochRef = useRef<number>(0);
+  const syncQueueRef = useRef<Promise<unknown>>(Promise.resolve());
+  const isExpressApiAvailableRef = useRef<boolean | null>(null);
+
+  const runSerializedSync = useCallback(<T,>(task: () => Promise<T>): Promise<T> => {
+    const next = syncQueueRef.current.then(task, task);
+    syncQueueRef.current = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
+  }, []);
 
   const [syncBannerNotice, setSyncBannerNotice] = useState<{
     type: 'syncing' | 'synced' | 'error';
@@ -733,6 +766,7 @@ export default function App() {
 
   const commitPendingSync = useCallback(
     (updater: (prev: PendingSyncState) => PendingSyncState) => {
+      mutationEpochRef.current += 1;
       const next = normalizePendingSyncState(updater(pendingSyncRef.current));
       pendingSyncRef.current = next;
       setPendingSync(next);
@@ -745,16 +779,24 @@ export default function App() {
     []
   );
 
-  const resetPendingSync = useCallback(() => {
-    const empty = createEmptyPendingSyncState();
-    pendingSyncRef.current = empty;
-    setPendingSync(empty);
-    try {
-      localStorage.removeItem(PENDING_SYNC_STORAGE_KEY);
-    } catch {
-      // ignore storage errors
-    }
-  }, []);
+  const clearFlushedPendingSync = useCallback(
+    (flushed: PendingSyncState) => {
+      if (!hasAnyPendingSync(flushed)) return;
+      const next = subtractPendingSyncState(pendingSyncRef.current, flushed);
+      pendingSyncRef.current = next;
+      setPendingSync(next);
+      try {
+        if (hasAnyPendingSync(next)) {
+          localStorage.setItem(PENDING_SYNC_STORAGE_KEY, JSON.stringify(next));
+        } else {
+          localStorage.removeItem(PENDING_SYNC_STORAGE_KEY);
+        }
+      } catch {
+        // ignore storage errors
+      }
+    },
+    []
+  );
 
   const markItemPendingUpsert = useCallback(
     (
@@ -1107,13 +1149,27 @@ export default function App() {
   const scheduleExpressSyncMirror = useCallback(
     (overridePayload?: AquariumSyncPayload, immediate: boolean = false) => {
       if (!isAdminLoggedIn || !isBrowserOnline()) return;
+      if (
+        customSyncEndpoint === DEFAULT_SYNC_ENDPOINT &&
+        isExpressApiAvailableRef.current === false
+      ) {
+        return;
+      }
       if (mirrorTimerRef.current) {
         window.clearTimeout(mirrorTimerRef.current);
         mirrorTimerRef.current = null;
       }
       const runMirror = () => {
         const payload = overridePayload ?? latestPayloadRef.current;
-        void pushCloudSnapshot(payload, ADMIN_DEFAULT_PASSWORD, customSyncEndpoint);
+        void pushCloudSnapshot(payload, ADMIN_DEFAULT_PASSWORD, customSyncEndpoint).then((res) => {
+          if (customSyncEndpoint === DEFAULT_SYNC_ENDPOINT) {
+            if (res.status === 404) {
+              isExpressApiAvailableRef.current = false;
+            } else if (res.ok) {
+              isExpressApiAvailableRef.current = true;
+            }
+          }
+        });
       };
       if (immediate) {
         runMirror();
@@ -1135,21 +1191,49 @@ export default function App() {
         successMessage?: string;
         onSuccess?: () => void;
       }
-    ) => {
+    ): Promise<boolean> => {
       if (options?.mirrorPayload) {
         scheduleExpressSyncMirror(options.mirrorPayload);
       } else if (isAdminLoggedIn) {
         scheduleExpressSyncMirror();
       }
-      if (!firebaseUser || !isFirebaseAdmin || !isBrowserOnline()) {
-        return;
+
+      if (!firebaseUser || !isFirebaseAdmin) {
+        setSyncStatus((prev) => ({
+          ...prev,
+          state: 'idle',
+          endpoint: 'localStorage (Chưa đăng nhập Google Admin)',
+          message: 'Đã lưu trên máy — cần Đăng nhập Google (Firebase) để đồng bộ Cloud',
+        }));
+        showSyncToast(
+          'error',
+          'Đã lưu trên máy này, nhưng CHƯA lên Cloud! Hãy bấm Trái tim Vàng -> Đăng nhập Google (Firebase) để đồng bộ sang mọi thiết bị.',
+          6500
+        );
+        return false;
       }
+
+      if (!isBrowserOnline()) {
+        setSyncStatus((prev) => ({
+          ...prev,
+          state: 'offline',
+          message: 'Ngoại tuyến · Đã giữ chờ đồng bộ',
+        }));
+        showSyncToast(
+          'error',
+          'Đang mất mạng — thay đổi đã được lưu tạm trên máy và sẽ tự đồng bộ lại khi có mạng.',
+          4500
+        );
+        return false;
+      }
+
       setSyncStatus((prev) => ({
         ...prev,
         state: 'syncing',
         endpoint: 'Firebase Firestore',
         message: 'Đang đồng bộ...',
       }));
+
       try {
         await task();
         options?.onSuccess?.();
@@ -1161,22 +1245,31 @@ export default function App() {
           endpoint: 'Firebase Firestore',
           message: options?.successMessage || 'Đã đồng bộ thành công',
         });
+        if (options?.successMessage) {
+          showSyncToast('synced', options.successMessage, 2800);
+        }
+        return true;
       } catch (err) {
-        const msg = err instanceof Error ? err.message : '';
-        if (
-          msg.startsWith('{') &&
-          (msg.includes('Missing or insufficient permissions') || msg.includes('PERMISSION_DENIED'))
-        ) {
-          throw err;
+        const parsed = parseFirestoreErrorMessage(err);
+        let friendlyError = 'Lưu lên Cloud chưa thành công — đã giữ an toàn trên máy để đồng bộ lại.';
+        if (parsed.isQuotaExceeded) {
+          friendlyError =
+            'Firestore đang vượt hạn mức miễn phí (Quota exceeded) — dữ liệu vẫn giữ an toàn trên máy.';
+        } else if (parsed.isPermissionDenied) {
+          friendlyError =
+            'Thiếu quyền ghi Firestore — hãy kiểm tra tài khoản Google Admin (f4llingb3hind527@gmail.com) và thử lại.';
         }
         setSyncStatus((prev) => ({
           ...prev,
           state: isBrowserOnline() ? 'error' : 'offline',
-          message: 'Đã lưu tạm cục bộ — bấm Đồng bộ lại khi có mạng',
+          endpoint: 'Firebase Firestore',
+          message: friendlyError,
         }));
+        showSyncToast('error', friendlyError, 6000);
+        return false;
       }
     },
-    [firebaseUser, isAdminLoggedIn, isFirebaseAdmin, scheduleExpressSyncMirror]
+    [firebaseUser, isAdminLoggedIn, isFirebaseAdmin, scheduleExpressSyncMirror, showSyncToast]
   );
 
   const handleUpdateTitle = useCallback(
@@ -1285,147 +1378,195 @@ export default function App() {
         return false;
       }
 
-      setSyncStatus((prev) => ({
-        ...prev,
-        state: 'syncing',
-        message: 'Đang đồng bộ...',
-      }));
-      if (showUserFeedback) {
-        showSyncToast('syncing', 'Đang đồng bộ...');
-      }
+      return runSerializedSync(async () => {
+        setSyncStatus((prev) => ({
+          ...prev,
+          state: 'syncing',
+          message: 'Đang đồng bộ...',
+        }));
+        if (showUserFeedback) {
+          showSyncToast('syncing', 'Đang đồng bộ...');
+        }
 
-      let firestorePulled = false;
-      let latestRemoteTs = getLastLocalSyncTimestamp();
-      let mergedRemotePayload: AquariumSyncPayload | null = null;
+        let firestoreReachable = false;
+        let firestorePulled = false;
+        let firestoreErrorMsg: string | null = null;
+        let latestRemoteTs = getLastLocalSyncTimestamp();
+        let mergedRemotePayload: AquariumSyncPayload | null = null;
 
-      // 1. ALWAYS pull server-first from Cloud Firestore BEFORE any write or /api/sync fallback
-      try {
-        const fbRes = await pullAquariumFromFirestore(isFirebaseAdmin, firebaseUser);
-        if (fbRes.hasRemoteData) {
-          const merged = mergeAquariumPayloadWithRemote(
-            fbRes.payload,
-            latestPayloadRef.current,
-            pendingSyncRef.current
-          );
-          mergedRemotePayload = merged;
-          latestRemoteTs = Math.max(fbRes.updatedAt, Date.now());
-          applySyncedPayload(merged, fbRes.updatedAt);
-          firestorePulled = true;
+        // 1. ALWAYS pull server-first from Cloud Firestore BEFORE any write or /api/sync fallback
+        try {
+          const fbRes = await pullAquariumFromFirestore(isFirebaseAdmin, firebaseUser);
+          firestoreReachable = fbRes.reachable;
+          if (fbRes.hasRemoteData) {
+            const merged = mergeAquariumPayloadWithRemote(
+              fbRes.payload,
+              latestPayloadRef.current,
+              pendingSyncRef.current
+            );
+            mergedRemotePayload = merged;
+            latestRemoteTs = Math.max(fbRes.updatedAt, Date.now());
+            applySyncedPayload(merged, fbRes.updatedAt);
+            firestorePulled = true;
+          }
 
           // Flush ONLY locally queued pending changes safely without deleting remote items
           if (firebaseUser && isFirebaseAdmin && hasAnyPendingSync(pendingSyncRef.current)) {
+            const pendingSnapshot = pendingSyncRef.current;
+            const flushedPayload = mergedRemotePayload ?? latestPayloadRef.current;
             const flushedTs = await flushPendingSyncToFirestore(
-              merged,
-              pendingSyncRef.current,
+              flushedPayload,
+              pendingSnapshot,
               firebaseUser
             );
-            resetPendingSync();
+            clearFlushedPendingSync(pendingSnapshot);
             latestRemoteTs = Math.max(latestRemoteTs, flushedTs);
             setLastLocalSyncTimestamp(latestRemoteTs);
-            void pushCloudSnapshot(merged, ADMIN_DEFAULT_PASSWORD, customSyncEndpoint);
+            firestorePulled = true;
+            scheduleExpressSyncMirror(flushedPayload, true);
+          }
+        } catch (fbErr) {
+          const parsed = parseFirestoreErrorMessage(fbErr);
+          if (parsed.isQuotaExceeded) {
+            firestoreErrorMsg = 'Firestore đang vượt hạn mức (Quota exceeded).';
+          } else if (parsed.isPermissionDenied) {
+            firestoreErrorMsg = 'Thiếu quyền truy cập Firestore.';
+          } else if (!parsed.isOfflineOrNetwork) {
+            firestoreErrorMsg = 'Không thể kết nối Firestore lúc này.';
           }
         }
-      } catch (fbErr) {
-        if (
-          fbErr instanceof Error &&
-          fbErr.message.startsWith('{') &&
-          (fbErr.message.includes('Missing or insufficient permissions') ||
-            fbErr.message.includes('PERMISSION_DENIED'))
-        ) {
+
+        // 2. Fallback to /api/sync ONLY when Firestore has no data & Express API is available
+        let res: Awaited<ReturnType<typeof pullCloudSnapshot>> = {
+          ok: true,
+          snapshot: null,
+        };
+        const shouldSkipMissingExpress =
+          customSyncEndpoint === DEFAULT_SYNC_ENDPOINT &&
+          isExpressApiAvailableRef.current === false;
+        if (!firestorePulled && !shouldSkipMissingExpress) {
+          res = await pullCloudSnapshot(customSyncEndpoint);
+          if (customSyncEndpoint === DEFAULT_SYNC_ENDPOINT) {
+            if (res.status === 404) {
+              isExpressApiAvailableRef.current = false;
+            } else if (res.ok) {
+              isExpressApiAvailableRef.current = true;
+            }
+          }
+          if (
+            res.ok &&
+            res.snapshot &&
+            sanitizeSyncPayload(res.snapshot.data) &&
+            (showUserFeedback || shouldAcceptRemoteSnapshot(latestRemoteTs, res.snapshot))
+          ) {
+            const mergedFromCloud = mergeAquariumPayloadWithRemote(
+              res.snapshot.data,
+              latestPayloadRef.current,
+              pendingSyncRef.current
+            );
+            mergedRemotePayload = mergedFromCloud;
+            latestRemoteTs = res.snapshot.updatedAt;
+            applySyncedPayload(mergedFromCloud, res.snapshot.updatedAt);
+          }
+        }
+
+        // 3. Refresh /api/ideas feed only when Express API is available
+        if (isExpressApiAvailableRef.current !== false) {
+          await refreshIdeas();
+        }
+
+        const pendingCountNow = countPendingSyncItems(pendingSyncRef.current);
+
+        if (firestoreErrorMsg) {
+          setSyncStatus((prev) => ({
+            ...prev,
+            state: 'error',
+            endpoint: 'Firebase Firestore',
+            message: firestoreErrorMsg,
+          }));
           if (showUserFeedback) {
-            showSyncToast('error', 'Thiếu quyền truy cập Firestore', 4000);
+            showSyncToast('error', firestoreErrorMsg, 4500);
           }
-          throw fbErr;
+          return false;
         }
-      }
 
-      // 2. Fallback to /api/sync ONLY when Firestore has no data (never overwrite Firestore with stale /api/sync)
-      let res: Awaited<ReturnType<typeof pullCloudSnapshot>> = {
-        ok: true,
-        snapshot: null,
-      };
-      if (!firestorePulled) {
-        res = await pullCloudSnapshot(customSyncEndpoint);
-        if (
-          res.ok &&
-          res.snapshot &&
-          sanitizeSyncPayload(res.snapshot.data) &&
-          (showUserFeedback || shouldAcceptRemoteSnapshot(latestRemoteTs, res.snapshot))
-        ) {
-          const mergedFromCloud = mergeAquariumPayloadWithRemote(
-            res.snapshot.data,
-            latestPayloadRef.current,
-            pendingSyncRef.current
-          );
-          mergedRemotePayload = mergedFromCloud;
-          latestRemoteTs = res.snapshot.updatedAt;
-          applySyncedPayload(mergedFromCloud, res.snapshot.updatedAt);
+        if (firestorePulled || firestoreReachable) {
+          const finalTs = latestRemoteTs || Date.now();
+          if (isAdminLoggedIn && !isFirebaseAdmin && pendingCountNow > 0) {
+            const msg = `Đang có ${pendingCountNow} thay đổi trên máy chưa lên Cloud — hãy Đăng nhập Google Admin!`;
+            setSyncStatus({
+              state: 'idle',
+              lastSyncedAt: finalTs,
+              endpoint: 'Firebase Firestore',
+              message: msg,
+            });
+            if (showUserFeedback) {
+              showSyncToast('error', msg, 5500);
+            }
+            return true;
+          }
+          setSyncStatus({
+            state: 'synced',
+            lastSyncedAt: finalTs,
+            endpoint: 'Firebase Firestore',
+            message: 'Đã đồng bộ thành công',
+          });
+          if (showUserFeedback) {
+            showSyncToast('synced', 'Đã đồng bộ thành công!', 3500);
+          }
+          return true;
         }
-      }
 
-      // 3. Always refresh /api/ideas feed safely (respecting pending deletions)
-      await refreshIdeas();
-
-      if (firestorePulled) {
-        const finalTs = latestRemoteTs || Date.now();
-        setSyncStatus({
-          state: 'synced',
-          lastSyncedAt: finalTs,
-          endpoint: 'Firebase Firestore',
-          message: 'Đã đồng bộ thành công',
-        });
-        if (showUserFeedback) {
-          showSyncToast('synced', 'Đã đồng bộ thành công!', 3500);
+        if (mergedRemotePayload && res.snapshot) {
+          setSyncStatus({
+            state: 'synced',
+            lastSyncedAt: res.snapshot.updatedAt,
+            endpoint: customSyncEndpoint,
+            message: 'Đã đồng bộ thành công',
+          });
+          if (showUserFeedback) {
+            showSyncToast('synced', 'Đã đồng bộ thành công!', 3500);
+          }
+          return true;
         }
-        return true;
-      }
 
-      if (mergedRemotePayload && res.snapshot) {
-        setSyncStatus({
-          state: 'synced',
-          lastSyncedAt: res.snapshot.updatedAt,
-          endpoint: customSyncEndpoint,
-          message: 'Đã đồng bộ thành công',
-        });
-        if (showUserFeedback) {
-          showSyncToast('synced', 'Đã đồng bộ thành công!', 3500);
+        if (!res.ok) {
+          setSyncStatus((prev) => ({
+            ...prev,
+            state: res.offline ? 'offline' : 'error',
+            message: res.offline
+              ? 'Ngoại tuyến · Lưu localStorage'
+              : 'Đã lưu cục bộ (localStorage)',
+          }));
+          if (showUserFeedback) {
+            showSyncToast('error', 'Không thể đồng bộ lúc này, đã giữ dữ liệu cục bộ', 3500);
+          }
+          return false;
         }
-        return true;
-      }
 
-      if (!res.ok) {
         setSyncStatus((prev) => ({
           ...prev,
-          state: res.offline ? 'offline' : 'error',
-          message: res.offline
-            ? 'Ngoại tuyến · Lưu localStorage'
-            : 'Đã lưu cục bộ (localStorage)',
+          state: 'synced',
+          lastSyncedAt: prev.lastSyncedAt || Date.now(),
+          endpoint: customSyncEndpoint,
+          message: 'Đã đồng bộ thành công',
         }));
         if (showUserFeedback) {
-          showSyncToast('error', 'Không thể đồng bộ lúc này, đã giữ dữ liệu cục bộ', 3500);
+          showSyncToast('synced', 'Đã đồng bộ thành công!', 3500);
         }
-        return false;
-      }
-
-      setSyncStatus((prev) => ({
-        ...prev,
-        state: 'synced',
-        lastSyncedAt: prev.lastSyncedAt || Date.now(),
-        endpoint: customSyncEndpoint,
-        message: 'Đã đồng bộ thành công',
-      }));
-      if (showUserFeedback) {
-        showSyncToast('synced', 'Đã đồng bộ thành công!', 3500);
-      }
-      return true;
+        return true;
+      });
     },
     [
-      customSyncEndpoint,
       applySyncedPayload,
-      isFirebaseAdmin,
+      clearFlushedPendingSync,
+      customSyncEndpoint,
       firebaseUser,
+      isAdminLoggedIn,
+      isFirebaseAdmin,
       refreshIdeas,
-      resetPendingSync,
+      runSerializedSync,
+      scheduleExpressSyncMirror,
       showSyncToast,
     ]
   );
@@ -1457,75 +1598,130 @@ export default function App() {
         return true;
       }
 
-      isPushingRef.current = true;
-      setSyncStatus((prev) => ({ ...prev, state: 'syncing', message: 'Đang đồng bộ...' }));
-      if (options?.showToast) {
-        showSyncToast('syncing', 'Đang đồng bộ...');
-      }
-
-      try {
-        let finalPayload = localDraft;
-        let firestoreSaved = false;
-
-        if (firebaseUser && isFirebaseAdmin) {
-          // ALWAYS read latest server state first and merge safely before non-destructive push
-          const fbRes = await pullAquariumFromFirestore(true, firebaseUser);
-          if (fbRes.hasRemoteData) {
-            finalPayload = mergeAquariumPayloadWithRemote(
-              fbRes.payload,
-              localDraft,
-              pendingSyncRef.current
-            );
-            applySyncedPayload(finalPayload, Math.max(fbRes.updatedAt, Date.now()));
-          }
-          const fbTs = await pushAquariumToFirestore(finalPayload, firebaseUser);
-          resetPendingSync();
-          setLastLocalSyncTimestamp(fbTs);
-          firestoreSaved = true;
-        }
-
-        const res = await pushCloudSnapshot(
-          finalPayload,
-          ADMIN_DEFAULT_PASSWORD,
-          customSyncEndpoint,
-          options
-        );
-        if (firestoreSaved || (res.ok && res.snapshot)) {
-          const ts = res.snapshot?.updatedAt || Date.now();
-          setLastLocalSyncTimestamp(ts);
-          setSyncStatus({
-            state: 'synced',
-            lastSyncedAt: ts,
-            endpoint: firestoreSaved ? 'Firebase Firestore' : customSyncEndpoint,
-            message: 'Đã đồng bộ thành công',
-          });
-          if (options?.showToast) {
-            showSyncToast('synced', 'Đã đồng bộ thành công!', 3500);
-          }
-          return true;
-        }
-
-        setSyncStatus((prev) => ({
-          ...prev,
-          state: res.offline ? 'offline' : 'error',
-          message: res.offline
-            ? 'Ngoại tuyến · Lưu localStorage'
-            : 'Đã lưu cục bộ (localStorage)',
-        }));
+      return runSerializedSync(async () => {
+        isPushingRef.current = true;
+        setSyncStatus((prev) => ({ ...prev, state: 'syncing', message: 'Đang đồng bộ...' }));
         if (options?.showToast) {
-          showSyncToast('error', 'Lưu Cloud chưa thành công, đã giữ bản cục bộ', 3500);
+          showSyncToast('syncing', 'Đang đồng bộ...');
         }
-        return false;
-      } finally {
-        isPushingRef.current = false;
-      }
+
+        try {
+          let finalPayload = localDraft;
+          let firestoreSaved = false;
+
+          if (firebaseUser && isFirebaseAdmin) {
+            const pendingSnapshot = pendingSyncRef.current;
+            const currentDraft = overridePayload ?? latestPayloadRef.current;
+            // ALWAYS read latest server state first and merge safely before non-destructive push
+            const fbRes = await pullAquariumFromFirestore(true, firebaseUser);
+            if (fbRes.hasRemoteData) {
+              finalPayload = mergeAquariumPayloadWithRemote(
+                fbRes.payload,
+                currentDraft,
+                pendingSnapshot
+              );
+              applySyncedPayload(finalPayload, Math.max(fbRes.updatedAt, Date.now()));
+            } else {
+              finalPayload = currentDraft;
+            }
+            const fbTs = await pushAquariumToFirestore(finalPayload, firebaseUser);
+            for (const id of pendingSnapshot.deletedCharacterIds) {
+              await deleteCharacterInFirestore(id);
+            }
+            for (const id of pendingSnapshot.deletedScenarioIds) {
+              await deleteScenarioFromFirestore(id);
+            }
+            for (const id of pendingSnapshot.deletedNoteIds) {
+              await deleteCharacterNoteFromFirestore(id);
+            }
+            for (const id of pendingSnapshot.deletedArtworkIds) {
+              await deleteArtworkFromFirestore(id);
+            }
+            for (const id of pendingSnapshot.deletedIdeaIds) {
+              await deleteIdeaFromFirestore(id, true);
+            }
+            clearFlushedPendingSync(pendingSnapshot);
+            setLastLocalSyncTimestamp(fbTs);
+            firestoreSaved = true;
+          }
+
+          let res: Awaited<ReturnType<typeof pushCloudSnapshot>> = { ok: false };
+          const shouldSkipMissingExpress =
+            customSyncEndpoint === DEFAULT_SYNC_ENDPOINT &&
+            isExpressApiAvailableRef.current === false;
+          if (!shouldSkipMissingExpress) {
+            res = await pushCloudSnapshot(
+              finalPayload,
+              ADMIN_DEFAULT_PASSWORD,
+              customSyncEndpoint,
+              options
+            );
+            if (customSyncEndpoint === DEFAULT_SYNC_ENDPOINT) {
+              if (res.status === 404) {
+                isExpressApiAvailableRef.current = false;
+              } else if (res.ok) {
+                isExpressApiAvailableRef.current = true;
+              }
+            }
+          }
+
+          if (firestoreSaved || (res.ok && res.snapshot)) {
+            const ts = (firestoreSaved ? getLastLocalSyncTimestamp() : res.snapshot?.updatedAt) || Date.now();
+            setLastLocalSyncTimestamp(ts);
+            setSyncStatus({
+              state: 'synced',
+              lastSyncedAt: ts,
+              endpoint: firestoreSaved ? 'Firebase Firestore' : customSyncEndpoint,
+              message: 'Đã đồng bộ thành công',
+            });
+            if (options?.showToast) {
+              showSyncToast('synced', 'Đã đồng bộ thành công!', 3500);
+            }
+            return true;
+          }
+
+          const needsGoogleAuthMsg = !firebaseUser || !isFirebaseAdmin
+            ? 'Cần Đăng nhập Google Admin (Firebase) để đồng bộ lên Cloud giữa các thiết bị!'
+            : 'Lưu Cloud chưa thành công, đã giữ bản cục bộ';
+
+          setSyncStatus((prev) => ({
+            ...prev,
+            state: res.offline ? 'offline' : 'error',
+            message: res.offline ? 'Ngoại tuyến · Lưu localStorage' : needsGoogleAuthMsg,
+          }));
+          if (options?.showToast) {
+            showSyncToast('error', needsGoogleAuthMsg, 5500);
+          }
+          return false;
+        } catch (err) {
+          const parsed = parseFirestoreErrorMessage(err);
+          const errMsg = parsed.isQuotaExceeded
+            ? 'Firestore đang vượt hạn mức (Quota exceeded) — đã giữ bản cục bộ.'
+            : parsed.isPermissionDenied
+            ? 'Thiếu quyền ghi Firestore — hãy kiểm tra tài khoản Google Admin (f4llingb3hind527@gmail.com).'
+            : 'Lưu Cloud chưa thành công — đã giữ bản cục bộ.';
+          setSyncStatus((prev) => ({
+            ...prev,
+            state: 'error',
+            endpoint: 'Firebase Firestore',
+            message: errMsg,
+          }));
+          if (options?.showToast) {
+            showSyncToast('error', errMsg, 5500);
+          }
+          return false;
+        } finally {
+          isPushingRef.current = false;
+        }
+      });
     },
     [
       applySyncedPayload,
+      clearFlushedPendingSync,
       customSyncEndpoint,
       firebaseUser,
       isFirebaseAdmin,
-      resetPendingSync,
+      runSerializedSync,
       showSyncToast,
     ]
   );
@@ -1548,21 +1744,23 @@ export default function App() {
     setIsAdminLoggedIn(false);
     setIsEditMode(false);
     if (firebaseUser && isFirebaseAdmin && hasAnyPendingSync(pendingBeforeLogout)) {
-      void (async () => {
+      void runSerializedSync(async () => {
         try {
           const fbRes = await pullAquariumFromFirestore(true, firebaseUser);
           const merged = fbRes.hasRemoteData
             ? mergeAquariumPayloadWithRemote(fbRes.payload, snapshotBeforeLogout, pendingBeforeLogout)
             : snapshotBeforeLogout;
           await flushPendingSyncToFirestore(merged, pendingBeforeLogout, firebaseUser);
-          resetPendingSync();
+          clearFlushedPendingSync(pendingBeforeLogout);
         } catch {
           // Keep pending in localStorage for next login
         }
-      })();
+      });
     }
-    void pushCloudSnapshot(snapshotBeforeLogout, ADMIN_DEFAULT_PASSWORD, customSyncEndpoint);
-  }, [customSyncEndpoint, firebaseUser, isFirebaseAdmin, resetPendingSync]);
+    if (isExpressApiAvailableRef.current !== false || customSyncEndpoint !== DEFAULT_SYNC_ENDPOINT) {
+      void pushCloudSnapshot(snapshotBeforeLogout, ADMIN_DEFAULT_PASSWORD, customSyncEndpoint);
+    }
+  }, [clearFlushedPendingSync, customSyncEndpoint, firebaseUser, isFirebaseAdmin, runSerializedSync]);
 
   const handleUpdateSyncEndpoint = useCallback((nextEndpoint: string) => {
     const saved = saveConfiguredSyncEndpoint(nextEndpoint);
@@ -1641,60 +1839,70 @@ export default function App() {
         setIsAdminLoggedIn(true);
         setIsEditMode(true);
 
-        // ALWAYS read server state from Firestore first, then merge safely with local pending changes
-        const fbRes = await pullAquariumFromFirestore(true, user);
-        if (!fbRes.hasRemoteData) {
-          const ts = await pushAquariumToFirestore(latestPayloadRef.current, user);
-          resetPendingSync();
-          setLastLocalSyncTimestamp(ts);
-          setSyncStatus({
-            state: 'synced',
-            lastSyncedAt: ts,
-            endpoint: 'Firebase Firestore',
-            message: 'Đã đồng bộ thành công',
-          });
-          showSyncToast('synced', 'Đã đồng bộ thành công!', 3500);
-        } else {
-          const merged = mergeAquariumPayloadWithRemote(
-            fbRes.payload,
-            latestPayloadRef.current,
-            pendingSyncRef.current
-          );
-          applySyncedPayload(merged, fbRes.updatedAt);
-          if (hasAnyPendingSync(pendingSyncRef.current)) {
-            const flushedTs = await flushPendingSyncToFirestore(
-              merged,
-              pendingSyncRef.current,
-              user
+        await runSerializedSync(async () => {
+          // ALWAYS read server state from Firestore first, then merge safely with local pending changes
+          const fbRes = await pullAquariumFromFirestore(true, user);
+          const pendingSnapshot = pendingSyncRef.current;
+          const localDraft = latestPayloadRef.current;
+
+          if (!fbRes.hasRemoteData) {
+            const ts = await pushAquariumToFirestore(localDraft, user);
+            clearFlushedPendingSync(pendingSnapshot);
+            setLastLocalSyncTimestamp(ts);
+            setSyncStatus({
+              state: 'synced',
+              lastSyncedAt: ts,
+              endpoint: 'Firebase Firestore',
+              message: 'Đã đồng bộ thành công',
+            });
+            showSyncToast('synced', 'Đã đồng bộ thành công!', 3500);
+          } else {
+            const merged = mergeAquariumPayloadWithRemote(
+              fbRes.payload,
+              localDraft,
+              pendingSnapshot
             );
-            resetPendingSync();
-            setLastLocalSyncTimestamp(flushedTs);
+            applySyncedPayload(merged, fbRes.updatedAt);
+            let finalTs = fbRes.updatedAt;
+            if (hasAnyPendingSync(pendingSnapshot)) {
+              const flushedTs = await flushPendingSyncToFirestore(
+                merged,
+                pendingSnapshot,
+                user
+              );
+              clearFlushedPendingSync(pendingSnapshot);
+              finalTs = Math.max(finalTs, flushedTs);
+              setLastLocalSyncTimestamp(finalTs);
+            }
+            if (isExpressApiAvailableRef.current !== false || customSyncEndpoint !== DEFAULT_SYNC_ENDPOINT) {
+              void pushCloudSnapshot(merged, ADMIN_DEFAULT_PASSWORD, customSyncEndpoint);
+            }
+            setSyncStatus({
+              state: 'synced',
+              lastSyncedAt: Math.max(finalTs, Date.now()),
+              endpoint: 'Firebase Firestore',
+              message: 'Đã đồng bộ thành công',
+            });
+            showSyncToast('synced', 'Đã đồng bộ thành công!', 3500);
           }
-          void pushCloudSnapshot(merged, ADMIN_DEFAULT_PASSWORD, customSyncEndpoint);
-          setSyncStatus({
-            state: 'synced',
-            lastSyncedAt: Math.max(fbRes.updatedAt, Date.now()),
-            endpoint: 'Firebase Firestore',
-            message: 'Đã đồng bộ thành công',
-          });
-          showSyncToast('synced', 'Đã đồng bộ thành công!', 3500);
-        }
+        });
       } else {
         setFirebaseAuthError(
-          `Tài khoản ${user.email || ''} đã kết nối nhưng không có quyền Admin Firebase.`
+          `Tài khoản ${user.email || ''} đã kết nối nhưng không có quyền Admin Firebase (cần f4llingb3hind527@gmail.com).`
         );
         setSyncBannerNotice(null);
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Không thể đăng nhập Google.';
-      if (!msg.includes('popup-closed-by-user')) {
-        setFirebaseAuthError(msg);
-        showSyncToast('error', msg, 4000);
+      const friendlyMsg = formatFirebaseAuthErrorVi(err);
+      const rawMsg = err instanceof Error ? err.message : '';
+      if (!rawMsg.includes('popup-closed-by-user')) {
+        setFirebaseAuthError(friendlyMsg);
+        showSyncToast('error', friendlyMsg, 5500);
       } else {
         setSyncBannerNotice(null);
       }
     }
-  }, [applySyncedPayload, customSyncEndpoint, resetPendingSync, showSyncToast]);
+  }, [applySyncedPayload, clearFlushedPendingSync, customSyncEndpoint, runSerializedSync, showSyncToast]);
 
   const handleFirebaseSignOut = useCallback(async () => {
     await signOutGoogle();
@@ -1718,35 +1926,52 @@ export default function App() {
         setIsFirebaseAdmin(adminOk);
         if (adminOk) {
           setIsAdminLoggedIn(true);
-          try {
-            const fbRes = await pullAquariumFromFirestore(true, user);
-            if (fbRes.hasRemoteData) {
-              const merged = mergeAquariumPayloadWithRemote(
-                fbRes.payload,
-                latestPayloadRef.current,
-                pendingSyncRef.current
-              );
-              applySyncedPayload(merged, fbRes.updatedAt);
-              if (hasAnyPendingSync(pendingSyncRef.current)) {
+          await runSerializedSync(async () => {
+            try {
+              const fbRes = await pullAquariumFromFirestore(true, user);
+              const pendingSnapshot = pendingSyncRef.current;
+              const localDraft = latestPayloadRef.current;
+              const merged = fbRes.hasRemoteData
+                ? mergeAquariumPayloadWithRemote(fbRes.payload, localDraft, pendingSnapshot)
+                : localDraft;
+              if (fbRes.hasRemoteData) {
+                applySyncedPayload(merged, fbRes.updatedAt);
+              }
+              if (hasAnyPendingSync(pendingSnapshot)) {
                 const flushedTs = await flushPendingSyncToFirestore(
                   merged,
-                  pendingSyncRef.current,
+                  pendingSnapshot,
                   user
                 );
-                resetPendingSync();
+                clearFlushedPendingSync(pendingSnapshot);
                 setLastLocalSyncTimestamp(flushedTs);
               }
+              setSyncStatus({
+                state: 'synced',
+                lastSyncedAt: Math.max(fbRes.updatedAt, Date.now()),
+                endpoint: 'Firebase Firestore',
+                message: 'Đã đồng bộ thành công',
+              });
+            } catch (err) {
+              const parsed = parseFirestoreErrorMessage(err);
+              if (parsed.isPermissionDenied || parsed.isQuotaExceeded) {
+                showSyncToast(
+                  'error',
+                  parsed.isQuotaExceeded
+                    ? 'Firestore đang vượt hạn mức (Quota exceeded).'
+                    : 'Thiếu quyền đồng bộ Firestore — kiểm tra Security Rules hoặc tài khoản Google Admin.',
+                  5000
+                );
+              }
             }
-          } catch {
-            // Realtime listener & manual sync remain available
-          }
+          });
         }
       } else {
         setIsFirebaseAdmin(false);
       }
     });
     return () => unsubscribe();
-  }, [applySyncedPayload, resetPendingSync]);
+  }, [applySyncedPayload, clearFlushedPendingSync, runSerializedSync, showSyncToast]);
 
   // Real-time Firebase Firestore listener for ALL devices (never drops patches due to stale local timestamps)
   useEffect(() => {
@@ -1763,6 +1988,19 @@ export default function App() {
           endpoint: 'Firebase Firestore',
           message: 'Đã đồng bộ thành công',
         }));
+      },
+      (err) => {
+        const parsed = parseFirestoreErrorMessage(err);
+        if (parsed.isPermissionDenied || parsed.isQuotaExceeded) {
+          setSyncStatus((prev) => ({
+            ...prev,
+            state: 'error',
+            endpoint: 'Firebase Firestore',
+            message: parsed.isQuotaExceeded
+              ? 'Firestore đang vượt hạn mức (Quota exceeded).'
+              : 'Lỗi quyền đọc đồng bộ realtime từ Firestore.',
+          }));
+        }
       }
     );
     return () => unsubscribe();
@@ -1811,16 +2049,23 @@ export default function App() {
     };
   }, [isFirebaseAuthReady, firebaseUser, characters]);
 
-  // Pull latest cloud snapshot on startup, tab focus, visibility return, reconnect, and periodic fallback
+  const handlePullFromCloudRef = useRef(handlePullFromCloud);
+  handlePullFromCloudRef.current = handlePullFromCloud;
+  const isAdminLoggedInRef = useRef(isAdminLoggedIn);
+  isAdminLoggedInRef.current = isAdminLoggedIn;
+
+  // Pull latest cloud snapshot AFTER Firebase Auth initializes, and on focus/visibility/reconnect
   useEffect(() => {
-    void handlePullFromCloud(false);
+    if (!isFirebaseAuthReady) return;
+    void handlePullFromCloudRef.current(false);
     const onVisibility = () => {
       if (document.visibilityState === 'visible') {
-        void handlePullFromCloud(false);
+        void handlePullFromCloudRef.current(false);
       } else if (
         document.visibilityState === 'hidden' &&
-        isAdminLoggedIn &&
-        mirrorTimerRef.current !== null
+        isAdminLoggedInRef.current &&
+        mirrorTimerRef.current !== null &&
+        isExpressApiAvailableRef.current !== false
       ) {
         window.clearTimeout(mirrorTimerRef.current);
         mirrorTimerRef.current = null;
@@ -1830,7 +2075,11 @@ export default function App() {
       }
     };
     const onPageHide = () => {
-      if (isAdminLoggedIn && mirrorTimerRef.current !== null) {
+      if (
+        isAdminLoggedInRef.current &&
+        mirrorTimerRef.current !== null &&
+        isExpressApiAvailableRef.current !== false
+      ) {
         window.clearTimeout(mirrorTimerRef.current);
         mirrorTimerRef.current = null;
         void pushCloudSnapshot(latestPayloadRef.current, ADMIN_DEFAULT_PASSWORD, customSyncEndpoint, {
@@ -1839,7 +2088,7 @@ export default function App() {
       }
     };
     const onFocusOrOnline = () => {
-      void handlePullFromCloud(false);
+      void handlePullFromCloudRef.current(false);
     };
     const onOffline = () => {
       setSyncStatus((prev) => ({
@@ -1850,7 +2099,7 @@ export default function App() {
     };
     const pollInterval = window.setInterval(() => {
       if (document.visibilityState === 'visible' && !isPushingRef.current) {
-        void handlePullFromCloud(false);
+        void handlePullFromCloudRef.current(false);
       }
     }, 30000);
     document.addEventListener('visibilitychange', onVisibility);
@@ -1866,7 +2115,7 @@ export default function App() {
       window.removeEventListener('online', onFocusOrOnline);
       window.removeEventListener('offline', onOffline);
     };
-  }, [customSyncEndpoint, handlePullFromCloud, isAdminLoggedIn]);
+  }, [customSyncEndpoint, isFirebaseAuthReady]);
 
   // Audio playback controls
   const handleNextSong = useCallback(() => {
@@ -3283,6 +3532,24 @@ export default function App() {
                     <X className="w-3.5 h-3.5 shrink-0" />
                   )}
                   <span>{syncBannerNotice.text}</span>
+                </div>
+              )}
+
+              {isAdminLoggedIn && !isFirebaseAdmin && hasAnyPendingSync(pendingSync) && (
+                <div
+                  data-testid="firebase-link-reminder"
+                  className="px-4 py-2 bg-[#FFF2D6] text-[#5C3A2E] text-xs font-body flex flex-wrap items-center justify-between gap-2"
+                >
+                  <span className="font-semibold">
+                    Đang có <strong>{countPendingSyncItems(pendingSync)}</strong> thay đổi chỉ mới lưu trên máy này — hãy liên kết Google Admin để đồng bộ lên Cloud cho các thiết bị khác.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleFirebaseSignIn()}
+                    className="px-3 py-1 rounded-xl bg-[#9EC5FE] hover:bg-[#7FB3FE] text-[#5C3A2E] text-[11px] font-display font-bold cursor-pointer lineless-btn shrink-0"
+                  >
+                    Đăng nhập Google (Firebase)
+                  </button>
                 </div>
               )}
 

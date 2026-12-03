@@ -152,7 +152,13 @@ export function shouldAcceptRemoteSnapshot(
 
 export async function pullCloudSnapshot(
   customEndpoint?: string
-): Promise<{ ok: boolean; offline?: boolean; snapshot: AquariumSyncSnapshot | null; error?: string }> {
+): Promise<{
+  ok: boolean;
+  status?: number;
+  offline?: boolean;
+  snapshot: AquariumSyncSnapshot | null;
+  error?: string;
+}> {
   const endpoint = (customEndpoint || getConfiguredSyncEndpoint()).trim() || DEFAULT_SYNC_ENDPOINT;
   if (!isBrowserOnline()) {
     return { ok: false, offline: true, snapshot: null, error: 'Offline' };
@@ -164,7 +170,7 @@ export async function pullCloudSnapshot(
       cache: 'no-store',
     });
     if (!res.ok) {
-      return { ok: false, snapshot: null, error: `HTTP ${res.status}` };
+      return { ok: false, status: res.status, snapshot: null, error: `HTTP ${res.status}` };
     }
     const json = (await res.json()) as { snapshot?: unknown; updatedAt?: number; data?: unknown };
     const candidate =
@@ -173,12 +179,12 @@ export async function pullCloudSnapshot(
         : (json as AquariumSyncSnapshot | null);
 
     if (!candidate) {
-      return { ok: true, snapshot: null };
+      return { ok: true, status: res.status, snapshot: null };
     }
 
     const sanitized = sanitizeSyncPayload(candidate.data);
     if (!sanitized) {
-      return { ok: true, snapshot: null };
+      return { ok: true, status: res.status, snapshot: null };
     }
 
     const validSnapshot: AquariumSyncSnapshot = {
@@ -188,7 +194,7 @@ export async function pullCloudSnapshot(
       data: sanitized,
     };
 
-    return { ok: true, snapshot: validSnapshot };
+    return { ok: true, status: res.status, snapshot: validSnapshot };
   } catch (err) {
     return {
       ok: false,
@@ -204,7 +210,13 @@ export async function pushCloudSnapshot(
   adminPasscode: string = ADMIN_DEFAULT_PASSWORD,
   customEndpoint?: string,
   options?: { keepalive?: boolean }
-): Promise<{ ok: boolean; offline?: boolean; snapshot?: AquariumSyncSnapshot; error?: string }> {
+): Promise<{
+  ok: boolean;
+  status?: number;
+  offline?: boolean;
+  snapshot?: AquariumSyncSnapshot;
+  error?: string;
+}> {
   const endpoint = (customEndpoint || getConfiguredSyncEndpoint()).trim() || DEFAULT_SYNC_ENDPOINT;
   if (!isBrowserOnline()) {
     return { ok: false, offline: true, error: 'Offline' };
@@ -230,13 +242,13 @@ export async function pushCloudSnapshot(
     });
 
     if (!res.ok) {
-      return { ok: false, error: `HTTP ${res.status}` };
+      return { ok: false, status: res.status, error: `HTTP ${res.status}` };
     }
 
     const json = (await res.json()) as { snapshot?: AquariumSyncSnapshot };
     const savedSnapshot = json.snapshot || snapshot;
     setLastLocalSyncTimestamp(savedSnapshot.updatedAt);
-    return { ok: true, snapshot: savedSnapshot };
+    return { ok: true, status: res.status, snapshot: savedSnapshot };
   } catch (err) {
     return {
       ok: false,
@@ -246,13 +258,30 @@ export async function pushCloudSnapshot(
   }
 }
 
+export async function checkCloudApiHealth(): Promise<boolean> {
+  if (!isBrowserOnline()) return false;
+  try {
+    const res = await fetch('/api/health', {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      cache: 'no-store',
+    });
+    if (!res.ok) return false;
+    const json = (await res.json().catch(() => null)) as { ok?: boolean } | null;
+    return Boolean(json?.ok);
+  } catch {
+    return false;
+  }
+}
+
 export function subscribeCloudSyncStream(
   onSnapshot: (snapshot: AquariumSyncSnapshot) => void
 ): () => void {
   if (typeof window === 'undefined' || typeof EventSource === 'undefined') {
     return () => {};
   }
-  const es = new EventSource('/api/sync/stream');
+  let cancelled = false;
+  let es: EventSource | null = null;
   const handleEvent = (rawEvent: Event) => {
     const msg = rawEvent as MessageEvent<string>;
     if (!msg.data) return;
@@ -276,12 +305,21 @@ export function subscribeCloudSyncStream(
       // ignore malformed SSE payloads
     }
   };
-  es.addEventListener('sync', handleEvent);
-  es.addEventListener('connected', handleEvent);
+
+  void checkCloudApiHealth().then((available) => {
+    if (cancelled || !available) return;
+    es = new EventSource('/api/sync/stream');
+    es.addEventListener('sync', handleEvent);
+    es.addEventListener('connected', handleEvent);
+  });
+
   return () => {
-    es.removeEventListener('sync', handleEvent);
-    es.removeEventListener('connected', handleEvent);
-    es.close();
+    cancelled = true;
+    if (es) {
+      es.removeEventListener('sync', handleEvent);
+      es.removeEventListener('connected', handleEvent);
+      es.close();
+    }
   };
 }
 

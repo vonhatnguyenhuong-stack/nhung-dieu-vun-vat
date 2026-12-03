@@ -571,9 +571,11 @@ export const AdminModal: React.FC<AdminModalProps> = ({
                     setHeaderSyncNotice(
                       ok
                         ? 'Đã đồng bộ thành công!'
-                        : 'Đã lưu cục bộ (localStorage) — sẽ đồng bộ khi có mạng.'
+                        : !isFirebaseAdmin
+                        ? 'Cần Đăng nhập Google Admin (Firebase) để đồng bộ lên Cloud giữa các thiết bị!'
+                        : 'Lưu lên Cloud chưa thành công — toàn bộ thay đổi đang được giữ an toàn trong localStorage.'
                     );
-                    setTimeout(() => setHeaderSyncNotice(null), 3200);
+                    setTimeout(() => setHeaderSyncNotice(null), 4200);
                   }}
                   className="min-h-[44px] sm:min-h-0 px-3 py-1.5 rounded-2xl bg-[#A8E6CF] hover:bg-[#8CE0C3] disabled:opacity-60 text-[#5C3A2E] text-xs font-display font-bold flex items-center gap-1.5 cursor-pointer lineless-btn transition-colors"
                 >
@@ -610,7 +612,7 @@ export const AdminModal: React.FC<AdminModalProps> = ({
             className="space-y-4 py-2 px-1"
           >
             <p className="text-xs font-handwriting text-center text-[#7A4B3A] leading-relaxed">
-              Nhập mật khẩu quản trị để mở khóa Bảng Quản Trị Admin (Nhạc, Nhân vật, Tags, Roleplay, Sth about char, Partners, Duyệt tranh, Connect Me).
+              Nhập mật khẩu quản trị để mở khóa chỉnh sửa trên thiết bị này, hoặc đăng nhập Google Admin bên dưới để lưu Cloud Firestore &amp; đồng bộ mọi thiết bị.
             </p>
 
             {authError && (
@@ -668,7 +670,7 @@ export const AdminModal: React.FC<AdminModalProps> = ({
             {onFirebaseSignIn && (
               <div className="pt-2 border-t border-[#DDF1FA] space-y-2">
                 <p className="text-[11px] font-body text-center text-[#7A4B3A]">
-                  Hoặc liên kết trực tiếp với Firebase Cloud bằng tài khoản Google Admin:
+                  Để lưu lên Firebase Cloud và đồng bộ sang các thiết bị khác (đặc biệt trên Vercel), hãy đăng nhập tài khoản Google Admin:
                 </p>
                 {firebaseAuthError && (
                   <div className="p-2.5 rounded-xl bg-[#FFE3EC] text-[#C93638] text-[11px] font-body font-bold text-center">
@@ -791,7 +793,9 @@ export const AdminModal: React.FC<AdminModalProps> = ({
                           setSyncNotice(
                             ok
                               ? 'Đã đồng bộ thành công! Dữ liệu đã được hợp nhất an toàn với Firestore.'
-                              : 'Đang ngoại tuyến hoặc chưa kết nối được Cloud — toàn bộ thay đổi được giữ chờ đồng bộ trong localStorage.'
+                              : !isFirebaseAdmin
+                              ? 'Cần Đăng nhập Google Admin (Firebase) để đồng bộ lên Cloud giữa các thiết bị! Toàn bộ thay đổi hiện đang được giữ an toàn trong localStorage.'
+                              : 'Lưu lên Cloud chưa thành công — toàn bộ thay đổi đang được giữ an toàn trong localStorage.'
                           );
                         }}
                         className="min-h-[44px] sm:min-h-0 px-4 py-2.5 rounded-2xl bg-[#A8E6CF] hover:bg-[#8CE0C3] disabled:opacity-60 text-[#5C3A2E] text-xs font-display font-bold flex items-center gap-1.5 cursor-pointer lineless-btn"
@@ -804,10 +808,16 @@ export const AdminModal: React.FC<AdminModalProps> = ({
                     {syncNotice && (
                       <div
                         data-testid="admin-sync-notice"
-                        className="px-3.5 py-2 rounded-2xl bg-[#FFFDF9] text-[#2B6E53] text-xs font-body font-bold flex items-center gap-2"
+                        className={`px-3.5 py-2 rounded-2xl text-xs font-body font-bold flex items-center gap-2 ${
+                          syncNotice.includes('Cần Đăng nhập') || syncNotice.includes('chưa thành công')
+                            ? 'bg-[#FFE3EC] text-[#C93638]'
+                            : 'bg-[#FFFDF9] text-[#2B6E53]'
+                        }`}
                       >
                         {syncStatus.state === 'syncing' ? (
                           <RefreshCw className="w-4 h-4 animate-spin shrink-0 text-[#367ADF]" />
+                        ) : syncNotice.includes('Cần Đăng nhập') || syncNotice.includes('chưa thành công') ? (
+                          <AlertCircle className="w-4 h-4 shrink-0" />
                         ) : (
                           <Check className="w-4 h-4 shrink-0" />
                         )}

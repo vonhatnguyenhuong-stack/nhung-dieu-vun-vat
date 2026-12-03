@@ -847,6 +847,81 @@ export function hasAnyPendingSync(pending: PendingSyncState): boolean {
   );
 }
 
+export function countPendingSyncItems(pending: PendingSyncState): number {
+  return (
+    pending.characterIds.length +
+    pending.deletedCharacterIds.length +
+    pending.scenarioIds.length +
+    pending.deletedScenarioIds.length +
+    pending.noteIds.length +
+    pending.deletedNoteIds.length +
+    pending.artworkIds.length +
+    pending.deletedArtworkIds.length +
+    pending.ideaIds.length +
+    pending.deletedIdeaIds.length +
+    pending.dirtyConfigKeys.length +
+    (pending.playlistDirty ? 1 : 0)
+  );
+}
+
+export function subtractPendingSyncState(
+  current: PendingSyncState,
+  flushed: PendingSyncState,
+  options?: { keepPlaylistDirty?: boolean }
+): PendingSyncState {
+  const removeFrom = (list: string[], removeList: string[]): string[] => {
+    if (removeList.length === 0) return list;
+    const removeSet = new Set(removeList);
+    return list.filter((item) => !removeSet.has(item));
+  };
+  const removeKeys = new Set(flushed.dirtyConfigKeys);
+
+  return normalizePendingSyncState({
+    characterIds: removeFrom(current.characterIds, flushed.characterIds),
+    deletedCharacterIds: removeFrom(current.deletedCharacterIds, flushed.deletedCharacterIds),
+    scenarioIds: removeFrom(current.scenarioIds, flushed.scenarioIds),
+    deletedScenarioIds: removeFrom(current.deletedScenarioIds, flushed.deletedScenarioIds),
+    noteIds: removeFrom(current.noteIds, flushed.noteIds),
+    deletedNoteIds: removeFrom(current.deletedNoteIds, flushed.deletedNoteIds),
+    artworkIds: removeFrom(current.artworkIds, flushed.artworkIds),
+    deletedArtworkIds: removeFrom(current.deletedArtworkIds, flushed.deletedArtworkIds),
+    ideaIds: removeFrom(current.ideaIds, flushed.ideaIds),
+    deletedIdeaIds: removeFrom(current.deletedIdeaIds, flushed.deletedIdeaIds),
+    dirtyConfigKeys: current.dirtyConfigKeys.filter((k) => !removeKeys.has(k)),
+    playlistDirty: options?.keepPlaylistDirty
+      ? current.playlistDirty
+      : current.playlistDirty && !flushed.playlistDirty,
+  });
+}
+
+export function bootstrapUnsyncedLocalPending(
+  currentPending: PendingSyncState,
+  localPayload: Pick<
+    AquariumSyncPayload,
+    'characters' | 'roleplayScenarios' | 'characterNotes' | 'artworks'
+  >,
+  lastSyncedAt: number
+): PendingSyncState {
+  if (lastSyncedAt > 0 || hasAnyPendingSync(currentPending)) {
+    return currentPending;
+  }
+  const hasLocalItems =
+    localPayload.characters.length > 0 ||
+    localPayload.roleplayScenarios.length > 0 ||
+    localPayload.characterNotes.length > 0 ||
+    localPayload.artworks.length > 0;
+  if (!hasLocalItems) {
+    return currentPending;
+  }
+  return normalizePendingSyncState({
+    ...currentPending,
+    characterIds: localPayload.characters.map((c) => c.id),
+    scenarioIds: localPayload.roleplayScenarios.map((s) => s.id),
+    noteIds: localPayload.characterNotes.map((n) => n.id),
+    artworkIds: localPayload.artworks.map((a) => a.id),
+  });
+}
+
 export function mergeCommentsById(
   primary: CommentItem[] = [],
   secondary: CommentItem[] = []

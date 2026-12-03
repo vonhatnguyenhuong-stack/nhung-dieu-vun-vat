@@ -77,6 +77,67 @@ export function isFirebaseQuotaError(error: unknown): boolean {
   return msg.toLowerCase().includes('quota exceeded');
 }
 
+export function parseFirestoreErrorMessage(error: unknown): {
+  isPermissionDenied: boolean;
+  isQuotaExceeded: boolean;
+  isOfflineOrNetwork: boolean;
+  rawError: string;
+  path: string | null;
+} {
+  const rawMessage = error instanceof Error ? error.message : String(error ?? '');
+  let innerError = rawMessage;
+  let path: string | null = null;
+  if (rawMessage.trim().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(rawMessage) as Partial<FirestoreErrorInfo>;
+      if (typeof parsed.error === 'string') innerError = parsed.error;
+      if (typeof parsed.path === 'string') path = parsed.path;
+    } catch {
+      // Fallback to raw message
+    }
+  }
+  const lower = `${rawMessage} ${innerError}`.toLowerCase();
+  return {
+    isPermissionDenied:
+      lower.includes('missing or insufficient permissions') ||
+      lower.includes('permission_denied') ||
+      lower.includes('permission-denied'),
+    isQuotaExceeded: lower.includes('quota exceeded') || lower.includes('resource-exhausted'),
+    isOfflineOrNetwork:
+      lower.includes('client is offline') ||
+      lower.includes('failed to get document because the client is offline') ||
+      lower.includes('network'),
+    rawError: innerError,
+    path,
+  };
+}
+
+export function formatFirebaseAuthErrorVi(error: unknown, currentHostname?: string): string {
+  const errObj = error as { code?: string; message?: string } | null;
+  const code = typeof errObj?.code === 'string' ? errObj.code : '';
+  const msg = error instanceof Error ? error.message : String(error ?? '');
+  const lower = `${code} ${msg}`.toLowerCase();
+  const host =
+    currentHostname ||
+    (typeof window !== 'undefined' && window.location?.hostname ? window.location.hostname : '');
+
+  if (lower.includes('auth/unauthorized-domain')) {
+    return host
+      ? `Tên miền "${host}" chưa được thêm vào Authorized domains trong Firebase Authentication. Hãy vào Firebase Console -> Authentication -> Settings -> Authorized domains và thêm "${host}".`
+      : 'Tên miền hiện tại chưa được cấp phép trong Firebase Authentication (Authorized domains).';
+  }
+  if (lower.includes('auth/popup-blocked')) {
+    return 'Trình duyệt đã chặn cửa sổ đăng nhập Google. Vui lòng bật cho phép Pop-up cho trang web này rồi thử lại.';
+  }
+  if (lower.includes('auth/popup-closed-by-user') || lower.includes('auth/cancelled-popup-request')) {
+    return 'Cửa sổ đăng nhập Google đã bị đóng trước khi hoàn tất.';
+  }
+  if (lower.includes('auth/network-request-failed')) {
+    return 'Lỗi kết nối mạng khi đăng nhập Google. Vui lòng kiểm tra Wi-Fi/4G và thử lại.';
+  }
+  return msg || 'Không thể đăng nhập Google.';
+}
+
 export function isFirebaseAdminUser(user: User | null | undefined): boolean {
   if (!user || !user.emailVerified || !user.email) return false;
   return user.email.trim().toLowerCase() === FIREBASE_ADMIN_EMAIL;

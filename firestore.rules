@@ -423,9 +423,9 @@ service cloud.firestore {
         incoming().diff(existing()).affectedKeys().hasOnly(['songs', 'updatedByUid', 'updatedAt']);
     }
 
-    // Public character profiles
+    // Public character profiles (guard resource != null & check isAdmin() first so Admin getDoc on non-existent docs never crashes)
     match /characters/{characterId} {
-      allow get: if isValidId(characterId) && (existing().isPublic == true || isAdmin());
+      allow get: if isValidId(characterId) && (isAdmin() || (resource != null && existing().isPublic == true));
       allow list: if existing().isPublic == true || isBootstrapAdmin();
       allow create: if isAdmin() &&
         isValidId(characterId) &&
@@ -482,7 +482,7 @@ service cloud.firestore {
 
     // Public roleplay scenarios
     match /roleplayScenarios/{scenarioId} {
-      allow get: if isValidId(scenarioId) && (existing().isPublic == true || isAdmin());
+      allow get: if isValidId(scenarioId) && (isAdmin() || (resource != null && existing().isPublic == true));
       allow list: if existing().isPublic == true || isBootstrapAdmin();
       allow create: if isAdmin() &&
         isValidId(scenarioId) &&
@@ -511,7 +511,7 @@ service cloud.firestore {
 
     // Public character notes (Sth about char)
     match /characterNotes/{noteId} {
-      allow get: if isValidId(noteId) && (existing().isPublic == true || isAdmin());
+      allow get: if isValidId(noteId) && (isAdmin() || (resource != null && existing().isPublic == true));
       allow list: if existing().isPublic == true || isBootstrapAdmin();
       allow create: if isAdmin() &&
         isValidId(noteId) &&
@@ -544,9 +544,8 @@ service cloud.firestore {
     // Community artworks (pending hidden from general public, approved public)
     match /artworks/{artworkId} {
       allow get: if isValidId(artworkId) && (
-        existing().status == 'approved' ||
         isAdmin() ||
-        isSignedOwner(existing().authorUid)
+        (resource != null && (existing().status == 'approved' || isSignedOwner(existing().authorUid)))
       );
       allow list: if existing().status == 'approved' ||
         isBootstrapAdmin() ||
@@ -576,12 +575,18 @@ service cloud.firestore {
           'clientCreatedAt',
           'updatedAt'
         ]);
-      allow delete: if isValidId(artworkId) && (isAdmin() || isSignedOwner(existing().authorUid));
+      allow delete: if isValidId(artworkId) && (
+        isAdmin() ||
+        (resource != null && isSignedOwner(existing().authorUid))
+      );
     }
 
     // Community postcard ideas (readable publicly when isPublic == true, or by author/admin)
     match /submittedIdeas/{ideaId} {
-      allow get: if isValidId(ideaId) && (existing().isPublic == true || isAdmin() || isSignedOwner(existing().authorUid));
+      allow get: if isValidId(ideaId) && (
+        isAdmin() ||
+        (resource != null && (existing().isPublic == true || isSignedOwner(existing().authorUid)))
+      );
       allow list: if existing().isPublic == true || isBootstrapAdmin() || (isEmailVerified() && existing().authorUid == request.auth.uid);
       allow create: if isEmailVerified() &&
         isValidId(ideaId) &&

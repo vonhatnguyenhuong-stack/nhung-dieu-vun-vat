@@ -68,4 +68,14 @@ test('firestore.rules enforces Eight Pillars security guards and avoids anti-pat
   assert.ok(rulesText.includes('isValidAnnouncementHistory('));
   assert.ok(rulesText.includes('data.siteTitles.size() <= 300'));
   assert.ok(!rulesText.includes('data.siteTitles.size() <= 80'));
+  assert.ok(
+    rulesText.includes('allow get: if isValidId(characterId) && (isAdmin() || (resource != null && existing().isPublic == true));'),
+    'characters allow get must check isAdmin() and resource != null before dereferencing existing()'
+  );
+  assert.ok(
+    rulesText.includes('allow get: if isValidId(scenarioId) && (isAdmin() || (resource != null && existing().isPublic == true));')
+  );
+  assert.ok(
+    rulesText.includes('allow get: if isValidId(noteId) && (isAdmin() || (resource != null && existing().isPublic == true));')
+  );
 });

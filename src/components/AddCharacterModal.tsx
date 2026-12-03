@@ -78,7 +78,7 @@ export const AddCharacterModal: React.FC<AddCharacterModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-labelledby="add-char-title"
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#5C3A2E]/35 backdrop-blur-sm animate-fade-in select-none overflow-y-auto"
+      className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-[#5C3A2E]/35 backdrop-blur-sm animate-fade-in select-none overflow-y-auto"
     >
       <div className="relative w-full max-w-lg rounded-[32px] bg-[#FFFDF9] text-[#5C3A2E] lineless-window my-auto max-h-[90vh] overflow-hidden flex flex-col">
         <div className="flex items-center justify-between px-5 py-3.5 bg-[#D4F5E6]">

@@ -64,7 +64,7 @@ export const AddMusicModal: React.FC<AddMusicModalProps> = ({ isOpen, onClose, o
       role="dialog"
       aria-modal="true"
       aria-labelledby="add-music-title"
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#5C3A2E]/35 backdrop-blur-sm animate-fade-in select-none"
+      className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-[#5C3A2E]/35 backdrop-blur-sm animate-fade-in select-none"
     >
       <div className="relative w-full max-w-lg rounded-[32px] bg-[#FFFDF9] text-[#5C3A2E] lineless-window overflow-hidden">
         <div className="flex items-center justify-between px-5 py-3.5 bg-[#FFE8F3]">

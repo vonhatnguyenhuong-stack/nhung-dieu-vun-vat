@@ -880,3 +880,62 @@ test('mergeCharactersForSync and mergeAquariumPayloadWithRemote preserve Firesto
   assert.deepEqual(mergedPayload.defaultTags, ['remoteTag']);
   assert.equal(mergedPayload.webMusic[0].title, 'Remote Song');
 });
+
+test('subtractPendingSyncState removes only flushed items and preserves concurrent edits', async () => {
+  const {
+    createEmptyPendingSyncState,
+    subtractPendingSyncState,
+    countPendingSyncItems,
+    bootstrapUnsyncedLocalPending,
+  } = await import('./logic');
+
+  const flushed = {
+    ...createEmptyPendingSyncState(),
+    characterIds: ['c1'],
+    deletedCharacterIds: ['c_old'],
+    dirtyConfigKeys: ['announcement' as const],
+    playlistDirty: true,
+  };
+  const current = {
+    ...createEmptyPendingSyncState(),
+    characterIds: ['c1', 'c2_concurrent'],
+    deletedCharacterIds: ['c_old'],
+    dirtyConfigKeys: ['announcement' as const, 'siteTitles' as const],
+    playlistDirty: true,
+  };
+
+  const remaining = subtractPendingSyncState(current, flushed);
+  assert.deepEqual(remaining.characterIds, ['c2_concurrent']);
+  assert.deepEqual(remaining.deletedCharacterIds, []);
+  assert.deepEqual(remaining.dirtyConfigKeys, ['siteTitles']);
+  assert.equal(remaining.playlistDirty, false);
+  assert.equal(countPendingSyncItems(remaining), 2);
+
+  // Bootstraps unsynced local items when lastSyncedAt === 0 and pending is empty
+  const bootstrapped = bootstrapUnsyncedLocalPending(
+    createEmptyPendingSyncState(),
+    {
+      characters: [{ id: 'legacy_c1', name: 'Legacy', tags: [], story: '', likes: 0, comments: [], createdAt: 1 }],
+      roleplayScenarios: [{ id: 'legacy_rp1', title: 'RP', prompt: 'Hi', createdAt: 1 }],
+      characterNotes: [],
+      artworks: [],
+    },
+    0
+  );
+  assert.deepEqual(bootstrapped.characterIds, ['legacy_c1']);
+  assert.deepEqual(bootstrapped.scenarioIds, ['legacy_rp1']);
+
+  // Does NOT bootstrap if already synced once (lastSyncedAt > 0)
+  const skipped = bootstrapUnsyncedLocalPending(
+    createEmptyPendingSyncState(),
+    {
+      characters: [{ id: 'stale_c1', name: 'Stale', tags: [], story: '', likes: 0, comments: [], createdAt: 1 }],
+      roleplayScenarios: [],
+      characterNotes: [],
+      artworks: [],
+    },
+    1700000000000
+  );
+  assert.deepEqual(skipped.characterIds, []);
+});
+

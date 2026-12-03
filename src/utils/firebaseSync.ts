@@ -332,14 +332,16 @@ function mapDocToIdea(data: Record<string, unknown>, docId: string): IdeaSubmiss
 
 export async function pullAquariumFromFirestore(
   isAdminAuth: boolean,
-  _currentUser: User | null
+  currentUser: User | null
 ): Promise<{
+  reachable: boolean;
   hasRemoteData: boolean;
   updatedAt: number;
   payload: AquariumSyncPayload;
 }> {
   let hasRemoteData = false;
   let maxUpdatedAt = 0;
+  const canListAll = isAdminAuth && isFirebaseAdminUser(currentUser);
 
   let announcement = FALLBACK_ANNOUNCEMENT;
   let announcementHistory: AnnouncementItem[] = [];
@@ -397,7 +399,7 @@ export async function pullAquariumFromFirestore(
   // 3. Characters (server-first!)
   const characters: Character[] = [];
   try {
-    const charQuery = isAdminAuth
+    const charQuery = canListAll
       ? collection(db, 'characters')
       : query(collection(db, 'characters'), where('isPublic', '==', true));
     const charSnap = await getDocsPreferServer(charQuery);
@@ -415,7 +417,7 @@ export async function pullAquariumFromFirestore(
   // 4. Roleplay Scenarios (server-first!)
   const roleplayScenarios: RoleplayScenario[] = [];
   try {
-    const rpQuery = isAdminAuth
+    const rpQuery = canListAll
       ? collection(db, 'roleplayScenarios')
       : query(collection(db, 'roleplayScenarios'), where('isPublic', '==', true));
     const rpSnap = await getDocsPreferServer(rpQuery);
@@ -433,7 +435,7 @@ export async function pullAquariumFromFirestore(
   // 5. Character Notes (server-first!)
   const characterNotes: CharacterNote[] = [];
   try {
-    const noteQuery = isAdminAuth
+    const noteQuery = canListAll
       ? collection(db, 'characterNotes')
       : query(collection(db, 'characterNotes'), where('isPublic', '==', true));
     const noteSnap = await getDocsPreferServer(noteQuery);
@@ -451,7 +453,7 @@ export async function pullAquariumFromFirestore(
   // 6. Artworks (server-first!)
   const artworks: Artwork[] = [];
   try {
-    const artQuery = isAdminAuth
+    const artQuery = canListAll
       ? collection(db, 'artworks')
       : query(collection(db, 'artworks'), where('status', '==', 'approved'));
     const artSnap = await getDocsPreferServer(artQuery);
@@ -469,7 +471,7 @@ export async function pullAquariumFromFirestore(
   // 7. Submitted Ideas (server-first!)
   const submittedIdeas: IdeaSubmission[] = [];
   try {
-    const ideaQuery = isAdminAuth
+    const ideaQuery = canListAll
       ? collection(db, 'submittedIdeas')
       : query(collection(db, 'submittedIdeas'), where('isPublic', '==', true));
     const ideaSnap = await getDocsPreferServer(ideaQuery);
@@ -489,6 +491,7 @@ export async function pullAquariumFromFirestore(
   }
 
   return {
+    reachable: true,
     hasRemoteData,
     updatedAt: maxUpdatedAt || Date.now(),
     payload: {
@@ -509,12 +512,26 @@ export async function pullAquariumFromFirestore(
 }
 
 export function subscribeAquariumRealtime(
-  _currentUser: User | null,
+  currentUser: User | null,
   isAdminAuth: boolean,
-  onPatch: (patch: Partial<AquariumSyncPayload>, updatedAt: number) => void
+  onPatch: (patch: Partial<AquariumSyncPayload>, updatedAt: number) => void,
+  onError?: (error: unknown) => void
 ): () => void {
   const unsubs: Array<() => void> = [];
   let hasServerConfigDoc = false;
+  const canListAll = isAdminAuth && isFirebaseAdminUser(currentUser);
+
+  const reportSnapshotError = (error: unknown, operationType: OperationType, path: string) => {
+    try {
+      handleFirestoreError(error, operationType, path);
+    } catch (wrapped) {
+      if (onError) {
+        onError(wrapped);
+      } else {
+        throw wrapped;
+      }
+    }
+  };
 
   unsubs.push(
     onSnapshot(
@@ -524,11 +541,11 @@ export function subscribeAquariumRealtime(
           hasServerConfigDoc = false;
           return;
         }
-        if (snap.metadata.fromCache && !hasServerConfigDoc) {
-          // Allow cached render immediately if non-empty, server event will follow
-        }
         if (!snap.metadata.fromCache) {
           hasServerConfigDoc = true;
+        }
+        if (snap.metadata.fromCache && !hasServerConfigDoc) {
+          // Allow cached render immediately if non-empty, server event will follow
         }
         const d = snap.data() as Record<string, unknown>;
         const ts = timestampToMillis(d.updatedAt);
@@ -558,7 +575,7 @@ export function subscribeAquariumRealtime(
         );
       },
       (error) => {
-        handleFirestoreError(error, OperationType.GET, 'aquariumConfig/main');
+        reportSnapshotError(error, OperationType.GET, 'aquariumConfig/main');
       }
     )
   );
@@ -574,12 +591,12 @@ export function subscribeAquariumRealtime(
         onPatch({ webMusic: songs }, timestampToMillis(d.updatedAt));
       },
       (error) => {
-        handleFirestoreError(error, OperationType.GET, 'playlists/webMusic');
+        reportSnapshotError(error, OperationType.GET, 'playlists/webMusic');
       }
     )
   );
 
-  const charQuery = isAdminAuth
+  const charQuery = canListAll
     ? collection(db, 'characters')
     : query(collection(db, 'characters'), where('isPublic', '==', true));
   unsubs.push(
@@ -599,12 +616,12 @@ export function subscribeAquariumRealtime(
         onPatch({ characters: items }, ts || Date.now());
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, 'characters');
+        reportSnapshotError(error, OperationType.LIST, 'characters');
       }
     )
   );
 
-  const rpQuery = isAdminAuth
+  const rpQuery = canListAll
     ? collection(db, 'roleplayScenarios')
     : query(collection(db, 'roleplayScenarios'), where('isPublic', '==', true));
   unsubs.push(
@@ -623,12 +640,12 @@ export function subscribeAquariumRealtime(
         onPatch({ roleplayScenarios: items }, ts || Date.now());
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, 'roleplayScenarios');
+        reportSnapshotError(error, OperationType.LIST, 'roleplayScenarios');
       }
     )
   );
 
-  const noteQuery = isAdminAuth
+  const noteQuery = canListAll
     ? collection(db, 'characterNotes')
     : query(collection(db, 'characterNotes'), where('isPublic', '==', true));
   unsubs.push(
@@ -647,12 +664,12 @@ export function subscribeAquariumRealtime(
         onPatch({ characterNotes: items }, ts || Date.now());
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, 'characterNotes');
+        reportSnapshotError(error, OperationType.LIST, 'characterNotes');
       }
     )
   );
 
-  const artQuery = isAdminAuth
+  const artQuery = canListAll
     ? collection(db, 'artworks')
     : query(collection(db, 'artworks'), where('status', '==', 'approved'));
   unsubs.push(
@@ -671,12 +688,12 @@ export function subscribeAquariumRealtime(
         onPatch({ artworks: items }, ts || Date.now());
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, 'artworks');
+        reportSnapshotError(error, OperationType.LIST, 'artworks');
       }
     )
   );
 
-  const ideaQuery = isAdminAuth
+  const ideaQuery = canListAll
     ? collection(db, 'submittedIdeas')
     : query(collection(db, 'submittedIdeas'), where('isPublic', '==', true));
   unsubs.push(
@@ -699,7 +716,7 @@ export function subscribeAquariumRealtime(
         onPatch({ submittedIdeas: items }, ts || Date.now());
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, 'submittedIdeas');
+        reportSnapshotError(error, OperationType.LIST, 'submittedIdeas');
       }
     )
   );
